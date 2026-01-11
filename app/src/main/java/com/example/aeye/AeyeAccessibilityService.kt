@@ -1,120 +1,125 @@
 package com.example.aeye
 
 import android.accessibilityservice.AccessibilityService
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Build
 import android.speech.tts.TextToSpeech
-import android.view.accessibility.AccessibilityEvent
 import android.util.Log
+import android.view.Display
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.label.ImageLabeling
+import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class AeyeAccessibilityService : AccessibilityService(), TextToSpeech.OnInitListener {
 
     private var tts: TextToSpeech? = null
-    private var isTtsReady = false
-    private var lastSpokenText: String = ""
+    private val TAG = "AeyeService"
+    private lateinit var executor: ExecutorService
+    private val labeler = ImageLabeling.getClient(ImageLabelerOptions.DEFAULT_OPTIONS)
 
-    // TIMESTAMPS
-    private var lastTypingTime: Long = 0
-    private var lastSentTime: Long = 0
+    override fun onCreate() {
+        super.onCreate()
+        tts = TextToSpeech(this, this)
+        executor = Executors.newSingleThreadExecutor()
+    }
 
-    override fun onServiceConnected() { tts = TextToSpeech(this, this) }
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null) return
+
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_FOCUSED, AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                val node = event.source ?: return
+                analyzeNode(node)
+            }
+        }
+    }
+
+    private fun analyzeNode(node: AccessibilityNodeInfo) {
+        val contentDescription = node.contentDescription
+        val text = node.text
+
+        if (contentDescription.isNullOrEmpty() && text.isNullOrEmpty()) {
+            // If it's an unlabelled node, try AI description
+            if (node.className == "android.widget.ImageView" || node.className == "android.widget.ImageButton") {
+                speak("Analyzing image...")
+                takeScreenshotAndDescribe(node)
+            }
+        } else {
+            // Standard reading
+            speak(contentDescription?.toString() ?: text.toString())
+        }
+    }
+
+    private fun takeScreenshotAndDescribe(node: AccessibilityNodeInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            takeScreenshot(Display.DEFAULT_DISPLAY, executor, object : TakeScreenshotCallback {
+                override fun onSuccess(screenshotResult: ScreenshotResult) {
+                    val bitmap = Bitmap.wrapHardwareBuffer(screenshotResult.hardwareBuffer, screenshotResult.colorSpace)
+                        ?: return
+                    
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    
+                    // Ensure bounds are within bitmap
+                    val safeRect = Rect(
+                        rect.left.coerceAtLeast(0),
+                        rect.top.coerceAtLeast(0),
+                        rect.right.coerceAtMost(bitmap.width),
+                        rect.bottom.coerceAtMost(bitmap.height)
+                    )
+
+                    if (safeRect.width() > 0 && safeRect.height() > 0) {
+                        val croppedBitmap = Bitmap.createBitmap(bitmap, safeRect.left, safeRect.top, safeRect.width(), safeRect.height())
+                        processImage(croppedBitmap)
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    Log.e(TAG, "Screenshot failed: $errorCode")
+                }
+            })
+        }
+    }
+
+    private fun processImage(bitmap: Bitmap) {
+        val image = InputImage.fromBitmap(bitmap, 0)
+        labeler.process(image)
+            .addOnSuccessListener { labels ->
+                if (labels.isNotEmpty()) {
+                    val description = "This looks like " + labels.joinToString(", ") { it.text }
+                    speak(description)
+                } else {
+                    speak("Could not identify this image.")
+                }
+            }
+            .addOnFailureListener { e ->
+                Log.e(TAG, "ML Kit processing failed", e)
+            }
+    }
+
+    private fun speak(text: String) {
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "AeyeTTS")
+    }
+
+    override fun onInterrupt() {
+        tts?.stop()
+    }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             tts?.setLanguage(Locale.US)
-            isTtsReady = true
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!isTtsReady || event == null) return
-
-        val packageName = event.packageName?.toString()?.lowercase() ?: ""
-        if (!packageName.contains("whatsapp")) return
-
-        val eventType = event.eventType
-        val viewId = event.source?.viewIdResourceName?.toString()?.lowercase() ?: ""
-        val text = event.text?.joinToString(", ") ?: ""
-        val className = event.className?.toString()?.lowercase() ?: ""
-
-        // --- TRACKER: EARN A "SEND TOKEN" BY TYPING ---
-        // We detect typing, but we stay silent. We just record the time.
-        if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED || className.contains("edittext")) {
-            lastTypingTime = System.currentTimeMillis()
-            return
-        }
-
-        // --- SCENARIO 1: DETECT SENT MESSAGE (Rapid Fire Fixed) ---
-        // If we see the Checkmark/Status ID appear
-        if (viewId.contains("id/status")) {
-
-            // CONDITION 1: Did we type recently? (Within last 5 seconds)
-            // This ensures we don't speak when just scrolling history.
-            if (System.currentTimeMillis() - lastTypingTime < 5000) {
-
-                // CONDITION 2: Anti-Spam (Reduced from 2000ms to 500ms)
-                // If 0.5 seconds have passed since the last "Message Sent", we are good to go.
-                if (System.currentTimeMillis() - lastSentTime > 500) {
-                    speakNow("Message sent")
-
-                    // Critical: Update the "Last Sent" time so we don't repeat immediately
-                    lastSentTime = System.currentTimeMillis()
-
-                    // Critical: Reset "Typing Time" to 0.
-                    // This "spends" the token. You must type again to send again.
-                    // This prevents the "Double Tick" update from triggering a second voice.
-                    lastTypingTime = 0
-                }
-            }
-            return
-        }
-
-        // --- SCENARIO 2: CLICKS (Opening Chats) ---
-        if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            if (text.isNotEmpty() && !isControl(text)) {
-                val chatName = extractChatName(text)
-                // Filter out "Message" placeholder text
-                if (chatName.lowercase() != "message" && !chatName.lowercase().contains("type a")) {
-                    speakNow("Opened chat with $chatName")
-                }
-            }
-        }
-
-        // --- SCENARIO 3: OPENING APP ---
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            if (text.contains("Chats") || text.contains("Updates")) {
-                // Don't say "Opened WhatsApp" if we are in the middle of a conversation (sent recently)
-                if (System.currentTimeMillis() - lastSentTime > 3000) {
-                    speakNow("Opened WhatsApp")
-                }
-            }
-        }
+    override fun onDestroy() {
+        super.onDestroy()
+        tts?.shutdown()
+        executor.shutdown()
     }
-
-    // --- HELPER FUNCTIONS ---
-
-    private fun speakNow(message: String) {
-        // Strict duplicate check (prevents echo)
-        if (message == lastSpokenText && System.currentTimeMillis() - lastSentTime < 500) return
-
-        Log.d("Aeye_WhatsApp", "Speaking: $message")
-        // Very short delay to keep it snappy
-        try { Thread.sleep(200) } catch (e: Exception) {}
-        tts?.speak(message, TextToSpeech.QUEUE_FLUSH, null, null)
-        lastSpokenText = message
-    }
-
-    private fun isControl(text: String): Boolean {
-        val t = text.lowercase()
-        return t == "search" || t == "camera" || t == "more options" ||
-                t == "calls" || t == "updates" || t == "communities" ||
-                t == "selected" || t.contains("unread message") ||
-                t == "message" || t.contains("voice message")
-    }
-
-    private fun extractChatName(fullText: String): String {
-        return fullText.split(",")[0].trim()
-    }
-
-    override fun onInterrupt() {}
-    override fun onDestroy() { tts?.shutdown(); super.onDestroy() }
 }
