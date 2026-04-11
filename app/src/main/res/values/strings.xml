@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">AEye</string>
+    <string name="accessibility_service_description">AEye Accessibility Service provides voice feedback and screen descriptions to assist visually impaired users.</string>
 </resources>
