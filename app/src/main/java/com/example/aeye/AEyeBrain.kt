@@ -6,34 +6,90 @@ data class AeyeCommand(
     val type: CommandType,
     val app: String,
     val recipient: String? = null,
-    val messageContent: String? = null
+    val messageContent: String? = null,
+    val foodItem: String? = null
 )
 
 enum class CommandType {
-    OPEN_APP,
-    SEND_MESSAGE,
-    CHECK_UNREAD,
-    READ_CHAT,
-    READ_LAST_UNREAD,
-    UNKNOWN
+    OPEN_APP, SEND_MESSAGE, CHECK_UNREAD, READ_CHAT, READ_LAST_UNREAD, ORDER_FOOD, NEXT, CONFIRM, CANCEL, UNKNOWN,
+    // CALL COMMANDS
+    ANSWER_CALL,
+    END_CALL,
+    MAKE_CALL, // <-- Outgoing Call
+    SPEAKER_ON, SPEAKER_OFF, MUTE_MIC, UNMUTE_MIC, HOLD_CALL, UNHOLD_CALL
 }
 
 class AeyeBrain {
 
-    fun process(spokenText: String): AeyeCommand {
-        var lowerText = spokenText.lowercase().trim()
+    private fun String.containsAny(vararg words: String): Boolean {
+        return words.any { this.contains(it) }
+    }
 
-        // 1. COMPLEX: "Open [Name] and read the last message"
-        if (lowerText.startsWith("open") && lowerText.contains("and read the last message")) {
-            // Logic: Cut out the instruction, keep the name
-            // "open minor project and read the last message" -> "minor project"
-            val name = lowerText.replace("open", "")
-                .split("and read")[0] // Stops at "and read"
+    fun process(spokenText: String): AeyeCommand {
+        val lowerText = spokenText.lowercase().trim()
+
+        // 1. OUTGOING CALLS
+        if (lowerText.startsWith("call ") || lowerText.startsWith("dial ")) {
+            val name = lowerText.replace("call ", "").replace("dial ", "").trim()
+            return AeyeCommand(CommandType.MAKE_CALL, "system", recipient = name)
+        }
+
+        // 2. INCOMING CALL HANDLING
+        if (lowerText.containsAny("pick up", "answer", "receive", "accept", "take it", "take the call")) {
+            return AeyeCommand(CommandType.ANSWER_CALL, "system")
+        }
+        if (lowerText.containsAny("end", "cut", "decline", "reject", "do not pick", "hang up", "busy", "disconnect")) {
+            return AeyeCommand(CommandType.END_CALL, "system")
+        }
+
+        if (lowerText.containsAny("unmute", "un mute", "turn on mic", "turn on microphone", "unmute me", "unmute the call")) {
+            return AeyeCommand(CommandType.UNMUTE_MIC, "system")
+        } else if (lowerText.containsAny("mute", "silence", "quiet", "turn off mic", "mute me", "mute the call")) {
+            return AeyeCommand(CommandType.MUTE_MIC, "system")
+        }
+
+        if (lowerText.containsAny("off speaker", "earpiece", "turn off speaker", "remove from speaker")) {
+            return AeyeCommand(CommandType.SPEAKER_OFF, "system")
+        } else if (lowerText.containsAny("speaker", "loud", "loudspeaker", "put on speaker")) {
+            return AeyeCommand(CommandType.SPEAKER_ON, "system")
+        }
+
+        if (lowerText.containsAny("unhold", "resume", "take off hold", "continue")) {
+            return AeyeCommand(CommandType.UNHOLD_CALL, "system")
+        } else if (lowerText.containsAny("hold", "pause", "wait", "keep on hold", "put on hold")) {
+            return AeyeCommand(CommandType.HOLD_CALL, "system")
+        }
+
+        // 3. NAVIGATION / SELECTION COMMANDS
+        if (lowerText == "next" || lowerText.containsAny("read further", "further", "continue", "yes")) {
+            return AeyeCommand(CommandType.NEXT, "")
+        }
+        if (lowerText.containsAny("order it", "order this", "order", "ok")) {
+            return AeyeCommand(CommandType.CONFIRM, "")
+        }
+        if (lowerText.containsAny("close the app", "close app", "stop", "cancel")) {
+            return AeyeCommand(CommandType.CANCEL, "")
+        }
+
+        // 4. FOOD ORDERING
+        if (lowerText.contains("order") && (lowerText.contains("zomato") || lowerText.contains("swiggy"))) {
+            val app = if (lowerText.contains("swiggy")) "swiggy" else "zomato"
+            val food = lowerText.replace("open", "")
+                .replace("order", "")
+                .replace(app, "")
+                .replace("and", "")
+                .replace("a ", " ")
+                .replace("  ", " ")
                 .trim()
+            return AeyeCommand(CommandType.ORDER_FOOD, app, foodItem = food)
+        }
+
+        // 5. WHATSAPP COMMANDS
+        if (lowerText.startsWith("open") && lowerText.contains("and read the last message")) {
+            val name = lowerText.replace("open", "").split("and read")[0].trim()
             return AeyeCommand(CommandType.READ_CHAT, "whatsapp", recipient = name)
         }
 
-        // 2. COMPLEX: "Open [Name] and read them"
         if (lowerText.startsWith("open") && (lowerText.contains("and read") || lowerText.contains("and check"))) {
             var name = lowerText.replace("open", "")
             name = name.split("and read")[0]
@@ -41,33 +97,28 @@ class AeyeBrain {
             return AeyeCommand(CommandType.READ_CHAT, "whatsapp", recipient = name.trim())
         }
 
-        // 3. SPECIFIC: "Read message from [Name]"
         if (lowerText.startsWith("read message from") || lowerText.startsWith("read messages from")) {
-            val name = lowerText.replace("read messages from", "")
-                .replace("read message from", "")
-                .trim()
+            val name = lowerText.replace("read messages from", "").replace("read message from", "").trim()
             return AeyeCommand(CommandType.READ_CHAT, "whatsapp", recipient = name)
         }
 
-        // 4. CONTEXT: "Read them"
         if (lowerText == "read them" || lowerText == "read it" || lowerText == "read messages") {
             return AeyeCommand(CommandType.READ_LAST_UNREAD, "whatsapp")
         }
 
-        // 5. CHECK MESSAGES
         if (lowerText.contains("check") || lowerText.contains("new message")) {
             return AeyeCommand(CommandType.CHECK_UNREAD, "whatsapp")
         }
 
-        // 6. SEND MESSAGE
         if (lowerText.contains("message") || lowerText.contains("send")) {
             return extractMessageCommand(lowerText)
         }
 
-        // 7. SIMPLE OPEN
         if (lowerText.startsWith("open")) {
             val name = lowerText.replace("open", "").trim()
             if (name == "whatsapp") return AeyeCommand(CommandType.OPEN_APP, "whatsapp")
+            if (name == "zomato") return AeyeCommand(CommandType.OPEN_APP, "zomato")
+            if (name == "swiggy") return AeyeCommand(CommandType.OPEN_APP, "swiggy")
             return AeyeCommand(CommandType.READ_CHAT, "whatsapp", recipient = name)
         }
 
